@@ -1,5 +1,5 @@
-/** TODO - Add splitting/inserting into internal nodes
-         - 
+/** TODO - Bug Fixes
+         - Schema redesign
 **/
 
 /** libraries **/
@@ -158,19 +158,19 @@ typedef struct{
 /*** code ***/
 
 void* getPage(Pager* pager, uint32_t pageNum){
-    if(pageNum > TABLE_MAX_PAGES){
+    if(pageNum >= TABLE_MAX_PAGES){
         printf("ERROR - Page number excedes maximum nuber of pages: %d > %d", pageNum, TABLE_MAX_PAGES);
         exit(EXIT_FAILURE);
     }
-
+ 
     if(pager->pages[pageNum] == NULL){
         void* page = malloc(PAGE_SIZE);
         uint32_t numPages = pager->fileLength / PAGE_SIZE;
-
+ 
         if(pager->fileLength % PAGE_SIZE){
             numPages += 1;
         }
-
+ 
         if(pageNum <= numPages){
             lseek(pager->fileDescriptor, pageNum * PAGE_SIZE, SEEK_SET);
             ssize_t bytesRead = read(pager->fileDescriptor, page, PAGE_SIZE);
@@ -230,7 +230,7 @@ uint32_t* leafNodeNextLeaf(void* node){
     return node + LEAF_NODE_NEXT_LEAF_OFFSET;
 }
 
-void* initLeafNode(void* node){
+void initLeafNode(void* node){
     setNodeType(node, NODE_LEAF);
     setNodeRoot(node, false);
     *leafNodeNumCells(node) = 0;
@@ -255,6 +255,7 @@ uint32_t* internalNodeChild(void* node, uint32_t childNum){
     uint32_t numKeys = *internalNodeNumKeys(node);
     if(childNum > numKeys){
         printf("ERROR - Tried to access childNum %d > numKeys %d\n", childNum, numKeys);
+        exit(EXIT_FAILURE);
     }else if(childNum == numKeys){
         uint32_t* rightChild = internalNodeRightChild(node);
         if(*rightChild == INVALID_PAGE_NUM){
@@ -272,26 +273,27 @@ uint32_t* internalNodeChild(void* node, uint32_t childNum){
     }
 }
 
+
 uint32_t* internalNodeKey(void* node, uint32_t keyNum){
     return (void*)internalNodeCell(node, keyNum) + INTERNAL_NODE_CHILD_SIZE;
 }
 
 uint32_t internalNodeFindChild(void* node, uint32_t key){
     uint32_t numKeys = *internalNodeNumKeys(node);
-
+ 
     uint32_t minIndex = 0;
     uint32_t maxIndex = numKeys;
-
+ 
     while(minIndex != maxIndex){
         uint32_t index = (minIndex + maxIndex) / 2;
-        uint32_t keyToRight = *internalNodeKey(node, key);
+        uint32_t keyToRight = *internalNodeKey(node, index);
         if(keyToRight >= key){
             maxIndex = index;
         }else{
             minIndex = index + 1;
         }
     }
-
+ 
     return minIndex;
 }
 
@@ -311,7 +313,7 @@ void initInternalNode(void* node){
 
 uint32_t getNodeMaxKey(Pager* pager, void* node){
     if(getNodeType(node) == NODE_LEAF){
-        return leafNodeKey(node, leafNodeNumCells(node) - 1);
+        return *leafNodeKey(node, *leafNodeNumCells(node) - 1);
     }
     void* rightChild = getPage(pager, *internalNodeRightChild(node));
     return getNodeMaxKey(pager, rightChild);
@@ -400,13 +402,14 @@ void createNewRoot(Table* table, uint32_t rightChildPageNum){
 
     if(getNodeType(root) == NODE_INTERNAL){
         void* child;
-        for(int i = 0; i < *internalNodeNumKeys(leftChild); i++){
-            child = getPage(table->pager, *internalNodeChild(leftChild, i));
+        for(uint32_t i = 0; i < *internalNodeNumKeys(root); i++){
+            child = getPage(table->pager, *internalNodeChild(root, i));
             *nodeParent(child) = leftChildPageNum;
         }
-        child = getPage(table->pager, *internalNodeRightChild(leftChild));
+        child = getPage(table->pager, *internalNodeRightChild(root));
         *nodeParent(child) = leftChildPageNum;
     }
+
 
     memcpy(leftChild, root, PAGE_SIZE);
     setNodeRoot(leftChild, false);
@@ -452,7 +455,7 @@ Cursor* leafNodeFind(Table* table, uint32_t pageNum, uint32_t key){
 
 Cursor* internalNodeFind(Table* table, uint32_t pageNum, uint32_t key){
     void* node = getPage(table->pager, pageNum);
-
+ 
     uint32_t childIndex = internalNodeFindChild(node, key);
     uint32_t childNum = *internalNodeChild(node, childIndex);
     void* child = getPage(table->pager, childNum);
@@ -462,6 +465,8 @@ Cursor* internalNodeFind(Table* table, uint32_t pageNum, uint32_t key){
         case NODE_INTERNAL  :
             return internalNodeFind(table, childNum, key);
     }
+    printf("ERROR - Unknown node type\n");
+    exit(EXIT_FAILURE);
 }
 
 void internalNodeSplitInsert(Table* table, uint32_t parentPageNum, uint32_t childPageNum);
@@ -506,36 +511,35 @@ void internalNodeSplitInsert(Table* table, uint32_t parentPageNum, uint32_t chil
     uint32_t oldPageNum = parentPageNum;
     void* oldNode = getPage(table->pager, parentPageNum);
     uint32_t oldMax = getNodeMaxKey(table->pager, oldNode);
-
+ 
     void* child = getPage(table->pager, childPageNum);
     uint32_t childMax = getNodeMaxKey(table->pager, child);
-
+ 
     uint32_t newPageNum = getUnusedPageNum(table->pager);
-
+    void* newNode = getPage(table->pager, newPageNum);
+    initInternalNode(newNode);
+ 
     uint32_t splittingRoot = isRootNode(oldNode);
-
+ 
     void* parent;
-    void* newNode;
-
+ 
     if(splittingRoot){
         createNewRoot(table, newPageNum);
         parent = getPage(table->pager, table->rootPageNum);
-
+ 
         oldPageNum = *internalNodeChild(parent, 0);
         oldNode = getPage(table->pager, oldPageNum);
     }else{
         parent = getPage(table->pager, *nodeParent(oldNode));
-        newNode = getPage(table->pager, newPageNum);
-        initInternalNode(newNode);
     }
     uint32_t* oldNumKeys = internalNodeNumKeys(oldNode);
     uint32_t curPageNum = *internalNodeRightChild(oldNode);
     void* cur = getPage(table->pager, curPageNum);
-
+ 
     internalNodeInsert(table, newPageNum, curPageNum);
     *nodeParent(cur) = newPageNum;
     *internalNodeRightChild(oldNode) = INVALID_PAGE_NUM;
-
+ 
     for(int i = INTERNAL_NODE_MAX_CELLS - 1; i > INTERNAL_NODE_MAX_CELLS / 2; i--){
         curPageNum = *internalNodeChild(oldNode, i);
         cur = getPage(table->pager, curPageNum);
@@ -545,15 +549,15 @@ void internalNodeSplitInsert(Table* table, uint32_t parentPageNum, uint32_t chil
     }
     *internalNodeRightChild(oldNode) = *internalNodeChild(oldNode, *oldNumKeys - 1);
     (*oldNumKeys)--;
-
+ 
     uint32_t maxAfterSplit = getNodeMaxKey(table->pager, oldNode);
     uint32_t destinationPageNum = childMax < maxAfterSplit ? oldPageNum : newPageNum;
-
+ 
     internalNodeInsert(table, destinationPageNum, childPageNum);
     *nodeParent(child) = destinationPageNum;
-
+ 
     updateInternalNodeKey(parent, oldMax, getNodeMaxKey(table->pager, oldNode));
-
+ 
     if(!splittingRoot){
         internalNodeInsert(table, *nodeParent(oldNode), newPageNum);
         *nodeParent(newNode) = *nodeParent(oldNode);
@@ -751,7 +755,7 @@ void readInput(InputBuffer* Inputbuffer){
 PrepareResult prepareInsert(InputBuffer* inputBuffer, Statement* statement){
     statement->type = STATEMENT_INSERT;
 
-    char* keyword = strtok(inputBuffer->buffer, " ");
+    strtok(inputBuffer->buffer, " ");
     char * idStr = strtok(NULL, " ");
     char * uname = strtok(NULL, " ");
     char * email = strtok(NULL, " ");
@@ -812,16 +816,16 @@ ExecuteResult executeInsert(Statement* statement, Table* table){
 
 ExecuteResult executeSelect(Statement* statement, Table* table){
     Cursor* cursor = tableStart(table);
-
+ 
     Row row;
     while(!(cursor->endOfTable)){
         deserializeRow(cursorValue(cursor), &row);
         printRow(&row);
         cursorAdvance(cursor);
     }
-
+ 
     free(cursor);
-
+ 
     return EXECUTE_SUCCESS;
 }
 
@@ -832,6 +836,8 @@ ExecuteResult executeStatement(Statement* statement, Table* table){
         case (STATEMENT_SELECT):
             return executeSelect(statement, table);
     }
+    printf("ERROR - Unknown statement type\n");
+    exit(EXIT_FAILURE);
 }
 
 /** meta commands **/
